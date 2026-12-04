@@ -146,7 +146,7 @@ kind: ProviderConfig
 metadata:
   name: flux
 spec:
-  # Optional: Reconciliation interval
+  # Optional: How often Flux checks the chart source and the HelmRelease for changes
   pollInterval: "5m"
   # Optional: ConfigMapKeySelector for a custom ca bundle (configmap will be copied to ManagedControlPlane)
   caBundleRef:
@@ -178,7 +178,7 @@ spec:
 
 | Field               | Type                 | Description                                                        |
 | ------------------- | -------------------- | ------------------------------------------------------------------ |
-| `spec.pollInterval` | duration             | How often to reconcile resources (default: 1m)                     |
+| `spec.pollInterval` | duration             | Sets `spec.interval` on the Flux `OCIRepository` and `HelmRelease` (default: 1m) |
 | `spec.certSecretRef`| object               | SecretRef for chart registry trust establishment                   |
 | `spec.caBundleRef`  | ConfigMapKeySelector | A configmap with a ca bundle used by Flux to verify certificates   |
 | `spec.versions`     | array                | The versions of Flux that can be installed                         |

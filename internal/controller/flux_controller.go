@@ -39,7 +39,13 @@ import (
 	"github.com/openmcp-project/service-provider-flux/pkg/flux"
 )
 
-const conditionReasonError = "ReconcileError"
+const (
+	conditionReasonError = "ReconcileError"
+
+	// progressCheckInterval is how long to wait before checking the managed resources again while they are not ready.
+	// Status changes of the managed resources don't trigger a reconcile, and the runtime only requeues every ~30m on its own.
+	progressCheckInterval = 10 * time.Second
+)
 
 // ErrManagedResources is an end-user facing error if errors are present inside Flux.Status.ManagedResources
 var ErrManagedResources = errors.New("resources contain reconcile errors")
@@ -70,6 +76,9 @@ func (r *FluxReconciler) CreateOrUpdate(ctx context.Context, obj *apiv1alpha1.Fl
 	}
 	if resultContainsErrors || err != nil {
 		return ctrl.Result{}, updateStatusError(obj, resultContainsErrors, err)
+	}
+	if !allResourcesReady(managedResources) {
+		return ctrl.Result{RequeueAfter: progressCheckInterval}, nil
 	}
 	return ctrl.Result{}, nil
 }

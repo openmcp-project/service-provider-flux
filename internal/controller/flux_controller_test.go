@@ -22,13 +22,24 @@ import (
 	"fmt"
 	"testing"
 
+	helmv2 "github.com/fluxcd/helm-controller/api/v2"
+	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
+	"github.com/openmcp-project/controller-utils/pkg/clusters"
 	ctrlerrors "github.com/openmcp-project/controller-utils/pkg/errors"
+	"github.com/openmcp-project/opencontrolplane-runtime/pkg/serviceprovider"
+	"github.com/openmcp-project/opencontrolplane-runtime/pkg/serviceprovider/clusteraccess"
 
 	apiv1alpha1 "github.com/openmcp-project/service-provider-flux/api/v1alpha1"
 	"github.com/openmcp-project/service-provider-flux/pkg/flux"
@@ -357,4 +368,31 @@ func Test_updateStatusError(t *testing.T) {
 			assert.Error(t, gotErr)
 		})
 	}
+}
+
+func TestCreateOrUpdate_RequeuesWhileProgressing(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, sourcev1.AddToScheme(scheme))
+	require.NoError(t, helmv2.AddToScheme(scheme))
+	restConfig := &rest.Config{Host: "https://cluster.example.com"}
+	platform := clusters.NewTestClusterFromClient("platform", fake.NewClientBuilder().WithScheme(scheme).Build()).WithRESTConfig(restConfig)
+	mcp := clusters.NewTestClusterFromClient("mcp", fake.NewClientBuilder().WithScheme(scheme).Build()).WithRESTConfig(restConfig)
+
+	r := &FluxReconciler{PlatformCluster: platform, PodNamespace: "provider-system"}
+	obj := &apiv1alpha1.Flux{
+		ObjectMeta: metav1.ObjectMeta{Name: "flux", Namespace: "project-a--ws-b"},
+		Spec:       apiv1alpha1.FluxSpec{Version: "v2.6.0"},
+	}
+	pc := &apiv1alpha1.ProviderConfig{
+		Spec: apiv1alpha1.ProviderConfigSpec{
+			Versions: []apiv1alpha1.FluxVersion{{Version: "v2.6.0", ChartVersion: "2.16.0", ChartURL: strPtr("oci://example.com/flux2")}},
+		},
+	}
+
+	// Flux hasn't reconciled the new HelmRelease yet, so the managed resources are not ready.
+	res, err := r.CreateOrUpdate(context.Background(), obj, pc, clusteraccess.ClusterContext{MCPCluster: mcp})
+	require.NoError(t, err)
+	assert.Equal(t, progressCheckInterval, res.RequeueAfter)
+	assert.Equal(t, serviceprovider.StatusPhaseProgressing, obj.Status.Phase)
 }
