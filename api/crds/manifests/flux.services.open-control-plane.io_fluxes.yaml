@@ -166,6 +166,9 @@ spec:
                   - phase
                   type: object
                 type: array
+              version:
+                description: Version is the installed Flux version
+                type: string
             required:
             - observedGeneration
             - phase

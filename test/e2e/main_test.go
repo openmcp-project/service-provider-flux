@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"github.com/openmcp-project/openmcp-testing/pkg/setup"
 	"github.com/openmcp-project/openmcp-testing/pkg/setup/extensions"
 	"github.com/openmcp-project/openmcp-testing/pkg/setup/extensions/fluxcd"
+	"github.com/openmcp-project/service-provider-flux/api/v1alpha1"
 )
 
 var testenv env.Environment
@@ -52,6 +54,9 @@ func TestMain(m *testing.M) {
 	}
 	testenv = env.NewWithConfig(envconf.New().WithNamespace(openmcp.Namespace))
 	openmcp.Bootstrap(testenv)
+	testenv.Setup(func(ctx context.Context, c *envconf.Config) (context.Context, error) {
+		return ctx, v1alpha1.AddToScheme(c.Client().Resources().GetScheme())
+	})
 	os.Exit(testenv.Run(m))
 }
 

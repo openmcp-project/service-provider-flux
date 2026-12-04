@@ -53,6 +53,8 @@ type FluxSpec struct {
 // FluxStatus defines the observed state of Flux.
 type FluxStatus struct {
 	commonapi.Status `json:",inline"`
+	// Version is the installed Flux version
+	Version string `json:"version,omitempty"`
 
 	// Resources managed by this Flux instance
 	// +optional

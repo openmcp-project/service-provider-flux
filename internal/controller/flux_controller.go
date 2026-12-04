@@ -27,22 +27,45 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/openmcp-project/controller-utils/pkg/clusters"
 	ctrlerrors "github.com/openmcp-project/controller-utils/pkg/errors"
+	"github.com/openmcp-project/extensibility-utils/pkg/objectmanager/flux/upgrade"
 	"github.com/openmcp-project/opencontrolplane-runtime/pkg/serviceprovider"
 	"github.com/openmcp-project/opencontrolplane-runtime/pkg/serviceprovider/clusteraccess"
 	libutils "github.com/openmcp-project/openmcp-operator/lib/utils"
+
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	apiv1alpha1 "github.com/openmcp-project/service-provider-flux/api/v1alpha1"
 	"github.com/openmcp-project/service-provider-flux/pkg/flux"
 )
 
-const conditionReasonError = "ReconcileError"
+const (
+	conditionReasonError = "ReconcileError"
+	messageInternalError = "internal controller error"
+)
 
-// ErrManagedResources is an end-user facing error if errors are present inside Flux.Status.ManagedResources
-var ErrManagedResources = errors.New("resources contain reconcile errors")
+var (
+	// ErrManagedResources is an end-user facing error if errors are present inside Flux.Status.ManagedResources
+	ErrManagedResources    = errors.New("resources contain reconcile errors")
+	errUpgradeFluxInstance = errUpgradeFlux{}
+)
+
+type errUpgradeFlux struct{}
+
+func (e errUpgradeFlux) Error() string {
+	return "upgrade requires resource migration to proceed"
+}
+
+func (e errUpgradeFlux) Is(target error) bool {
+	// treat as user input error
+	return target == ctrlerrors.ErrInvalidUserInput
+}
 
 // FluxReconciler reconciles a Flux object
 type FluxReconciler struct {
@@ -56,56 +79,86 @@ type FluxReconciler struct {
 
 // CreateOrUpdate is called on every add or update event
 func (r *FluxReconciler) CreateOrUpdate(ctx context.Context, obj *apiv1alpha1.Flux, pc *apiv1alpha1.ProviderConfig, clusters clusteraccess.ClusterContext) (ctrl.Result, error) {
-	serviceprovider.StatusProgressing(obj, "Reconciling", "Reconcile in progress")
-	mgr, err := r.createObjectManager(obj, pc, clusters)
+	// select requested version from provider config
+	fluxVersion, err := selectFluxVersion(obj.Spec.Version, pc)
 	if err != nil {
-		serviceprovider.StatusProgressing(obj, conditionReasonError, err.Error())
-		return ctrl.Result{}, ctrlerrors.IgnoreInvalidUserInput(err)
+		return ctrl.Result{}, updateStatusError(obj, err)
+	}
+	upgradeResult, err := r.upgradeGate(ctx, obj, clusters.MCPCluster.Client(), fluxVersion)
+	if err != nil {
+		return ctrl.Result{}, updateStatusError(obj, err)
+	}
+	if upgradeResult != nil && !upgradeResult.Allowed {
+		return ctrl.Result{}, updateStatusError(obj, errUpgradeFluxInstance)
+	}
+	mgr, err := r.createObjectManager(obj, pc, clusters, fluxVersion)
+	if err != nil {
+		return ctrl.Result{}, updateStatusError(obj, err)
 	}
 	results, err := mgr.Apply(ctx)
 	managedResources, resultContainsErrors := resultsToResources(ctx, results)
 	obj.Status.Resources = managedResources
-	if allResourcesReady(managedResources) && err == nil {
+	if resultContainsErrors {
+		err = errors.Join(ErrManagedResources, err)
+	}
+	if err != nil {
+		return ctrl.Result{}, updateStatusError(obj, err)
+	}
+	if obj.Status.ObservedGeneration != obj.Generation {
+		// exit early to prevent missing status transitions of managed resources
+		serviceprovider.StatusProgressing(obj, "Reconciling", "Reconcile in progress")
+		return ctrl.Result{RequeueAfter: time.Second * 5}, nil
+	}
+	if allResourcesReady(managedResources) {
+		obj.Status.Version = obj.Spec.Version
 		serviceprovider.StatusReady(obj)
+		return ctrl.Result{}, nil
 	}
-	if resultContainsErrors || err != nil {
-		return ctrl.Result{}, updateStatusError(obj, resultContainsErrors, err)
-	}
-	return ctrl.Result{}, nil
+	serviceprovider.StatusProgressing(obj, "Reconciling", "Reconcile in progress")
+	return ctrl.Result{RequeueAfter: time.Second * 5}, nil
 }
 
 // Delete is called on every delete event
 func (r *FluxReconciler) Delete(ctx context.Context, obj *apiv1alpha1.Flux, pc *apiv1alpha1.ProviderConfig, clusters clusteraccess.ClusterContext) (ctrl.Result, error) {
-	serviceprovider.StatusTerminating(obj)
-	mgr, err := r.createObjectManager(obj, pc, clusters)
+	fluxVersion, err := selectFluxVersion(obj.Spec.Version, pc)
 	if err != nil {
-		serviceprovider.StatusProgressing(obj, conditionReasonError, err.Error())
-		return ctrl.Result{}, ctrlerrors.IgnoreInvalidUserInput(err)
+		return ctrl.Result{}, updateStatusError(obj, err)
+	}
+	mgr, err := r.createObjectManager(obj, pc, clusters, fluxVersion)
+	if err != nil {
+		return ctrl.Result{}, updateStatusError(obj, err)
 	}
 	results, err := mgr.Delete(ctx)
 	managedResources, resultContainsErrors := resultsToResources(ctx, results)
 	obj.Status.Resources = managedResources
+	if resultContainsErrors {
+		err = errors.Join(ErrManagedResources, err)
+	}
 	if flux.AllDeleted(results) && err == nil {
 		return ctrl.Result{}, nil
 	}
 	if resultContainsErrors || err != nil {
-		return ctrl.Result{}, updateStatusError(obj, resultContainsErrors, err)
+		return ctrl.Result{}, updateStatusError(obj, err)
 	}
+	serviceprovider.StatusTerminating(obj)
 	return ctrl.Result{
 		RequeueAfter: time.Second * 5,
 	}, nil
 }
 
-func updateStatusError(obj *apiv1alpha1.Flux, resourceErrors bool, err error) error {
-	if resourceErrors {
-		err = errors.Join(ErrManagedResources, err)
+func updateStatusError(obj *apiv1alpha1.Flux, err error) error {
+	if obj.GetDeletionTimestamp().IsZero() {
+		serviceprovider.StatusProgressing(obj, conditionReasonError, userErrorMessage(err))
+	} else {
+		serviceprovider.StatusTerminatingWithReason(obj, conditionReasonError, userErrorMessage(err))
 	}
-	serviceprovider.StatusProgressing(obj, conditionReasonError, userErrorMessage(err))
+	if errors.Is(err, ctrlerrors.ErrInvalidUserInput) {
+		statusPhaseFailed(obj, err.Error())
+	}
 	return ctrlerrors.IgnoreInvalidUserInput(err)
 }
 
 // userErrorMessage constructs an end-user facing error message.
-// Only end-user errors are processed.
 func userErrorMessage(err error) string {
 	if err == nil {
 		return ""
@@ -120,21 +173,57 @@ func userErrorMessage(err error) string {
 	if errors.Is(err, flux.ErrConfigMapCleanup) {
 		errorMessages = append(errorMessages, flux.ErrConfigMapCleanup.Error())
 	}
+	if len(errorMessages) == 0 {
+		errorMessages = append(errorMessages, messageInternalError)
+	}
 	return strings.Join(errorMessages, "; ")
 }
 
-func (r *FluxReconciler) createObjectManager(obj *apiv1alpha1.Flux, pc *apiv1alpha1.ProviderConfig, clusters clusteraccess.ClusterContext) (flux.Manager, error) {
+func (r *FluxReconciler) upgradeGate(ctx context.Context, obj *apiv1alpha1.Flux, controlPlaneClient client.Client, fluxVersion apiv1alpha1.FluxVersion) (*upgrade.Result, error) {
+	if obj.Status.Version == "" || obj.Spec.Version == obj.Status.Version {
+		// no upgrade; skip check and drop upgrade condition
+		meta.RemoveStatusCondition(obj.GetConditions(), "UpgradeAllowed")
+		return nil, nil
+	}
+	res, err := upgrade.Allowed(ctx, r.PlatformCluster.Client(), controlPlaneClient, types.NamespacedName{Name: fluxVersion.ChartPullSecret, Namespace: r.PodNamespace}, *fluxVersion.ChartURL, fluxVersion.ChartVersion)
+	status := metav1.ConditionFalse
+	if res.Allowed {
+		status = metav1.ConditionTrue
+	}
+	reason := res.Reason
+	message := res.Message
+	if reason == "" {
+		reason = "ReconcileError"
+		message = "Internal upgrade error"
+	}
+	meta.SetStatusCondition(obj.GetConditions(), metav1.Condition{
+		Type:               "UpgradeAllowed",
+		Status:             status,
+		ObservedGeneration: obj.GetGeneration(),
+		Reason:             reason,
+		Message:            message,
+	})
+	return &res, err
+}
+
+// statusPhaseFailed indicates errors that require user interaction
+func statusPhaseFailed(obj *apiv1alpha1.Flux, message string) {
+	meta.SetStatusCondition(obj.GetConditions(), metav1.Condition{
+		Type:               "Ready",
+		Status:             metav1.ConditionFalse,
+		ObservedGeneration: obj.GetGeneration(),
+		Reason:             "BadRequest",
+		Message:            message,
+	})
+	obj.SetObservedGeneration(obj.GetGeneration())
+	obj.SetPhase("Failed")
+}
+
+func (r *FluxReconciler) createObjectManager(obj *apiv1alpha1.Flux, pc *apiv1alpha1.ProviderConfig, clusters clusteraccess.ClusterContext, fluxVersion apiv1alpha1.FluxVersion) (flux.Manager, error) {
 	tenantNamespace, err := libutils.StableMCPNamespace(obj.Name, obj.Namespace)
 	if err != nil {
 		return nil, fmt.Errorf("failed to determine tenant namespace for Flux deployment: %w", err)
 	}
-
-	// select requested version from provider config
-	fluxVersion, err := selectFluxVersion(obj.Spec.Version, pc)
-	if err != nil {
-		return nil, err
-	}
-
 	// Extract helm values to determine namespace and image pull secrets
 	helmValues, err := flux.ExtractHelmValues(fluxVersion.Values)
 	if err != nil {

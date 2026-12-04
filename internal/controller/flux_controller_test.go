@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -282,79 +283,69 @@ func Test_updateStatusError(t *testing.T) {
 	tests := []struct {
 		name string // description of this test case
 		// Named input parameters for target function.
-		obj             *apiv1alpha1.Flux
-		resourceErrors  bool
-		err             error
-		wantMessage     string
-		wantIgnoreError bool
+		err         error
+		wantMessage string
+		wantErr     bool
 	}{
 		{
-			name:           "resource error",
-			obj:            &apiv1alpha1.Flux{},
-			resourceErrors: true,
-			err:            nil,
-			wantMessage:    ErrManagedResources.Error(),
+			name:        "resource error",
+			err:         ErrManagedResources,
+			wantMessage: ErrManagedResources.Error(),
+			wantErr:     true,
 		},
 		{
-			name:           "secret cleanup error",
-			obj:            &apiv1alpha1.Flux{},
-			resourceErrors: false,
-			err:            flux.ErrSecretCleanup,
-			wantMessage:    flux.ErrSecretCleanup.Error(),
+			name:        "secret cleanup error",
+			err:         flux.ErrSecretCleanup,
+			wantMessage: flux.ErrSecretCleanup.Error(),
+			wantErr:     true,
 		},
 		{
-			name:           "combined resource and secret cleanup error",
-			obj:            &apiv1alpha1.Flux{},
-			resourceErrors: true,
-			err:            flux.ErrSecretCleanup,
-			wantMessage:    fmt.Sprintf("%s; %s", ErrManagedResources.Error(), flux.ErrSecretCleanup.Error()),
+			name:        "combined resource and secret cleanup error",
+			err:         errors.Join(ErrManagedResources, flux.ErrSecretCleanup),
+			wantMessage: fmt.Sprintf("%s; %s", ErrManagedResources.Error(), flux.ErrSecretCleanup.Error()),
+			wantErr:     true,
 		},
 		{
-			name:           "configmap cleanup error",
-			obj:            &apiv1alpha1.Flux{},
-			resourceErrors: false,
-			err:            flux.ErrConfigMapCleanup,
-			wantMessage:    flux.ErrConfigMapCleanup.Error(),
+			name:        "configmap cleanup error",
+			err:         flux.ErrConfigMapCleanup,
+			wantMessage: flux.ErrConfigMapCleanup.Error(),
+			wantErr:     true,
 		},
 		{
-			name:           "combined resource and configmap cleanup error",
-			obj:            &apiv1alpha1.Flux{},
-			resourceErrors: true,
-			err:            flux.ErrConfigMapCleanup,
-			wantMessage:    fmt.Sprintf("%s; %s", ErrManagedResources.Error(), flux.ErrConfigMapCleanup.Error()),
+			name:        "combined resource and configmap cleanup error",
+			err:         errors.Join(ErrManagedResources, flux.ErrConfigMapCleanup),
+			wantMessage: fmt.Sprintf("%s; %s", ErrManagedResources.Error(), flux.ErrConfigMapCleanup.Error()),
+			wantErr:     true,
 		},
 		{
-			name:           "resource error and no end-user error",
-			obj:            &apiv1alpha1.Flux{},
-			resourceErrors: true,
-			err:            errors.New("non-user-facing-error"),
-			wantMessage:    ErrManagedResources.Error(),
+			name:        "resource error and no end-user error",
+			err:         errors.Join(errors.New("non-user-facing-error"), ErrManagedResources),
+			wantMessage: ErrManagedResources.Error(),
+			wantErr:     true,
 		},
 		{
-			name:           "no end-user error",
-			obj:            &apiv1alpha1.Flux{},
-			resourceErrors: false,
-			err:            errors.New("non-user-facing-error"),
-			wantMessage:    "",
+			name:        "no end-user error",
+			err:         errors.New("non-user-facing-error"),
+			wantMessage: messageInternalError,
+			wantErr:     true,
 		},
 		{
-			name:            "ignore invalid user input",
-			obj:             &apiv1alpha1.Flux{},
-			resourceErrors:  true,
-			err:             fmt.Errorf("test: %w", ctrlerrors.ErrInvalidUserInput),
-			wantMessage:     ErrManagedResources.Error(),
-			wantIgnoreError: true,
+			name:        "ignore invalid user input",
+			err:         fmt.Errorf("%w: test", ctrlerrors.ErrInvalidUserInput),
+			wantMessage: fmt.Sprintf("%s: test", ctrlerrors.ErrInvalidUserInput.Error()),
+			wantErr:     false,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			gotErr := updateStatusError(tt.obj, tt.resourceErrors, tt.err)
-			assert.Equal(t, tt.wantMessage, tt.obj.Status.Conditions[0].Message)
-			if tt.wantIgnoreError {
-				assert.Nil(t, gotErr)
+			obj := &apiv1alpha1.Flux{}
+			gotErr := updateStatusError(obj, tt.err)
+			assert.Equal(t, tt.wantMessage, obj.Status.Conditions[0].Message)
+			if tt.wantErr {
+				require.Error(t, gotErr)
 				return
 			}
-			assert.Error(t, gotErr)
+			assert.NoError(t, gotErr)
 		})
 	}
 }

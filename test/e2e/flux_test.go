@@ -10,8 +10,11 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	v1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/e2e-framework/klient/k8s"
 	klientresources "sigs.k8s.io/e2e-framework/klient/k8s/resources"
 	"sigs.k8s.io/e2e-framework/klient/wait"
 	"sigs.k8s.io/e2e-framework/klient/wait/conditions"
@@ -226,10 +229,6 @@ func TestServiceProvider(t *testing.T) {
 			return ctx
 		}).
 		Assess("provider config update with new secret references", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-			if err := v1alpha1.AddToScheme(c.Client().Resources().GetScheme()); err != nil {
-				t.Errorf("failed to add api types to client scheme: %s", err)
-				return ctx
-			}
 			providerConfig := &v1alpha1.ProviderConfig{}
 			providerConfig.SetName("flux")
 
@@ -310,10 +309,6 @@ func TestServiceProvider(t *testing.T) {
 			return ctx
 		}).
 		Assess("provider config update with new ca bundle reference", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-			if err := v1alpha1.AddToScheme(c.Client().Resources().GetScheme()); err != nil {
-				t.Errorf("failed to add api types to client scheme: %s", err)
-				return ctx
-			}
 			providerConfig := &v1alpha1.ProviderConfig{}
 			providerConfig.SetName("flux")
 			if err := c.Client().Resources().Get(ctx, "flux", "openmcp-system", providerConfig); err != nil {
@@ -381,10 +376,6 @@ func TestServiceProvider(t *testing.T) {
 			return ctx
 		}).
 		Assess("provider config update drops pull secrets", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-			if err := v1alpha1.AddToScheme(c.Client().Resources().GetScheme()); err != nil {
-				t.Errorf("failed to add api types to client scheme: %s", err)
-				return ctx
-			}
 			providerConfig := &v1alpha1.ProviderConfig{}
 			providerConfig.SetName("flux")
 			if err := c.Client().Resources().Get(ctx, "flux", "openmcp-system", providerConfig); err != nil {
@@ -484,6 +475,136 @@ func TestServiceProvider(t *testing.T) {
 			}
 			return ctx
 		}).
-		Teardown(providers.DeleteMCP(mcpName, wait.WithTimeout(5*time.Minute)))
+		Teardown(providers.DeleteMCP(mcpName, wait.WithTimeout(5*time.Minute))).
+		Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+			config := &v1alpha1.ProviderConfig{Name: "flux"}
+			if err := c.Client().Resources().Delete(ctx, config); err != nil {
+				t.Errorf("failed to delete provider config: %v", err)
+			}
+			return ctx
+		})
 	testenv.Test(t, basicProviderTest.Feature())
+}
+
+func TestUpgrade(t *testing.T) {
+	upgrade := features.New("upgrade test").
+		Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+			config := &v1alpha1.ProviderConfig{
+				Name: "flux",
+				Spec: v1alpha1.ProviderConfigSpec{
+					Versions: []v1alpha1.FluxVersion{
+						{
+							Version:      "2.5.1",
+							ChartVersion: "2.15.0",
+							ChartURL:     new("oci://ghcr.io/fluxcd-community/charts/flux2"),
+						},
+						{
+							Version:      "2.8.3",
+							ChartVersion: "2.18.2",
+							ChartURL:     new("oci://ghcr.io/fluxcd-community/charts/flux2"),
+						},
+					},
+				},
+			}
+			if err := c.Client().Resources().Create(ctx, config); err != nil {
+				t.Fatalf("create provider config: %v", err)
+			}
+			return ctx
+		}).
+		Setup(providers.CreateMCP("test")).
+		Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+			onboardingConfig, err := clusterutils.OnboardingConfig()
+			v1alpha1.AddToScheme(onboardingConfig.GetClient().Resources().GetScheme())
+			if err != nil {
+				t.Fatal(err)
+				return ctx
+			}
+			flux := &v1alpha1.Flux{
+				Name:      "test",
+				Namespace: corev1.NamespaceDefault,
+				Spec:      v1alpha1.FluxSpec{Version: "2.5.1"},
+			}
+			if err := onboardingConfig.Client().Resources().Create(ctx, flux); err != nil {
+				t.Fatalf("create flux: %v", err)
+			}
+			if err := wait.For(openmcpconditions.Match(flux, onboardingConfig, "Ready", corev1.ConditionTrue), wait.WithTimeout(2*time.Minute)); err != nil {
+				t.Fatalf("Flux v2.5.1 not ready: %v", err)
+			}
+			return ctx
+		}).
+		Assess("upgrade from v2.5.1 to v2.8.3 is blocked due to dropped CRD version(s)", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+			onboardingConfig, err := clusterutils.OnboardingConfig()
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = v1alpha1.AddToScheme(onboardingConfig.GetClient().Resources().GetScheme())
+			if err != nil {
+				t.Fatal(err)
+			}
+			flux := &v1alpha1.Flux{}
+			if err := onboardingConfig.Client().Resources().Get(ctx, "test", corev1.NamespaceDefault, flux); err != nil {
+				t.Fatalf("fetch flux resource failed: %v", err)
+			}
+			flux.Spec.Version = "2.8.3"
+			if err := onboardingConfig.Client().Resources().Update(ctx, flux); err != nil {
+				t.Fatalf("flux version update failed: %v", err)
+			}
+			if err := wait.For(openmcpconditions.Match(flux, onboardingConfig, "UpgradeAllowed", corev1.ConditionFalse), wait.WithTimeout(2*time.Minute)); err != nil {
+				t.Fatalf("Flux update not blocked after version update: %v", err)
+			}
+			flux.Spec.Version = "2.5.1"
+			if err := onboardingConfig.Client().Resources().Update(ctx, flux); err != nil {
+				t.Fatalf("flux version update failed: %v", err)
+			}
+			if err := wait.For(openmcpconditions.Match(flux, onboardingConfig, "Ready", corev1.ConditionTrue), wait.WithTimeout(2*time.Minute)); err != nil {
+				t.Fatalf("Flux reset to live version: %v", err)
+			}
+			if err := onboardingConfig.Client().Resources().Get(ctx, "test", corev1.NamespaceDefault, flux); err != nil {
+				t.Fatalf("fetch flux resource failed: %v", err)
+			}
+			if meta.FindStatusCondition(flux.Status.Conditions, "UpgradeAllowed") != nil {
+				t.Fatalf("ugrade allowed condition not removed")
+			}
+			// patch OCIRepository storedVersions to ["v1"] to unblock upgrade
+			mcpClient, err := clusterutils.MCPConfig(ctx, c, "test")
+			if err != nil {
+				t.Fatalf("control plane client setup: %v", err)
+			}
+			if err := v1.AddToScheme(mcpClient.Client().Resources().GetScheme()); err != nil {
+				t.Fatalf("add CRD scheme to control plane client: %v", err)
+			}
+			ociRepoCRD := v1.CustomResourceDefinition{Name: "ocirepositories.source.toolkit.fluxcd.io"}
+			if err := mcpClient.Client().Resources().Get(ctx, ociRepoCRD.Name, "", &ociRepoCRD); err != nil {
+				t.Fatalf("retrieve OCIRepository CRD: %v", err)
+			}
+			if err := mcpClient.Client().Resources().PatchStatus(ctx, &ociRepoCRD, k8s.Patch{
+				PatchType: types.MergePatchType,
+				Data:      []byte(`{"status": {"storedVersions": ["v1"]}}`),
+			}); err != nil {
+				t.Fatalf("patch OCIRepository CRD status: %v", err)
+			}
+			flux.Spec.Version = "2.8.3"
+			if err := onboardingConfig.Client().Resources().Update(ctx, flux); err != nil {
+				t.Fatalf("flux version update failed: %v", err)
+			}
+			if err := wait.For(openmcpconditions.Match(flux, onboardingConfig, "UpgradeAllowed", corev1.ConditionTrue), wait.WithTimeout(2*time.Minute)); err != nil {
+				t.Fatalf("Flux update not allowed after storedVersion removal: %v", err)
+			}
+			return ctx
+		}).
+		Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+			onboardingConfig, err := clusterutils.OnboardingConfig()
+			v1alpha1.AddToScheme(onboardingConfig.GetClient().Resources().GetScheme())
+			if err != nil {
+				t.Error(err)
+				return ctx
+			}
+			flux := &v1alpha1.Flux{Name: "test", Namespace: "default"}
+			if err := onboardingConfig.Client().Resources().Delete(ctx, flux); err != nil {
+				t.Errorf("delete flux: %v", err)
+			}
+			return ctx
+		}).
+		Teardown(providers.DeleteMCP(mcpName, wait.WithTimeout(5*time.Minute)))
+	testenv.Test(t, upgrade.Feature())
 }
