@@ -27,12 +27,14 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/openmcp-project/controller-utils/pkg/clusters"
 	ctrlerrors "github.com/openmcp-project/controller-utils/pkg/errors"
 	"github.com/openmcp-project/opencontrolplane-runtime/pkg/serviceprovider"
 	"github.com/openmcp-project/opencontrolplane-runtime/pkg/serviceprovider/clusteraccess"
+	"github.com/openmcp-project/opencontrolplane-runtime/pkg/serviceprovider/remoteplacement"
 	libutils "github.com/openmcp-project/openmcp-operator/lib/utils"
 
 	apiv1alpha1 "github.com/openmcp-project/service-provider-flux/api/v1alpha1"
@@ -52,12 +54,14 @@ type FluxReconciler struct {
 	PlatformCluster *clusters.Cluster
 	// PodNamespace is the namespace where this controller is deployed in.
 	PodNamespace string
+	// Placement selects where the managed Flux controllers run.
+	Placement remoteplacement.Placement
 }
 
 // CreateOrUpdate is called on every add or update event
 func (r *FluxReconciler) CreateOrUpdate(ctx context.Context, obj *apiv1alpha1.Flux, pc *apiv1alpha1.ProviderConfig, clusters clusteraccess.ClusterContext) (ctrl.Result, error) {
 	serviceprovider.StatusProgressing(obj, "Reconciling", "Reconcile in progress")
-	mgr, err := r.createObjectManager(obj, pc, clusters)
+	mgr, err := r.createObjectManager(ctx, obj, pc, clusters)
 	if err != nil {
 		serviceprovider.StatusProgressing(obj, conditionReasonError, err.Error())
 		return ctrl.Result{}, ctrlerrors.IgnoreInvalidUserInput(err)
@@ -77,7 +81,7 @@ func (r *FluxReconciler) CreateOrUpdate(ctx context.Context, obj *apiv1alpha1.Fl
 // Delete is called on every delete event
 func (r *FluxReconciler) Delete(ctx context.Context, obj *apiv1alpha1.Flux, pc *apiv1alpha1.ProviderConfig, clusters clusteraccess.ClusterContext) (ctrl.Result, error) {
 	serviceprovider.StatusTerminating(obj)
-	mgr, err := r.createObjectManager(obj, pc, clusters)
+	mgr, err := r.createObjectManager(ctx, obj, pc, clusters)
 	if err != nil {
 		serviceprovider.StatusProgressing(obj, conditionReasonError, err.Error())
 		return ctrl.Result{}, ctrlerrors.IgnoreInvalidUserInput(err)
@@ -123,7 +127,7 @@ func userErrorMessage(err error) string {
 	return strings.Join(errorMessages, "; ")
 }
 
-func (r *FluxReconciler) createObjectManager(obj *apiv1alpha1.Flux, pc *apiv1alpha1.ProviderConfig, clusters clusteraccess.ClusterContext) (flux.Manager, error) {
+func (r *FluxReconciler) createObjectManager(ctx context.Context, obj *apiv1alpha1.Flux, pc *apiv1alpha1.ProviderConfig, clusters clusteraccess.ClusterContext) (flux.Manager, error) {
 	tenantNamespace, err := libutils.StableMCPNamespace(obj.Name, obj.Namespace)
 	if err != nil {
 		return nil, fmt.Errorf("failed to determine tenant namespace for Flux deployment: %w", err)
@@ -143,19 +147,45 @@ func (r *FluxReconciler) createObjectManager(obj *apiv1alpha1.Flux, pc *apiv1alp
 
 	// Create managed clusters
 	platformCluster := flux.NewManagedCluster(r.PlatformCluster, r.PlatformCluster.RESTConfig(), tenantNamespace, flux.PlatformCluster)
+	controllersOnPlatform := r.Placement.IsPlatform()
 
 	// Support namespace override from Helm values
-	fluxNamespace := flux.DefaultFluxNamespace
-	if helmValues.NamespaceOverride != "" {
-		fluxNamespace = helmValues.NamespaceOverride
+	fluxNamespace := installationNamespace(flux.DefaultFluxNamespace, helmValues.NamespaceOverride, tenantNamespace, controllersOnPlatform)
+	mcpNamespace := fluxNamespace
+	mcpCluster := flux.NewManagedCluster(clusters.MCPCluster, clusters.MCPCluster.RESTConfig(), mcpNamespace, flux.ManagedControlPlane)
+	var remoteNamespace flux.ManagedObject
+	var credential flux.ManagedObject
+	var remoteCredentialBytes []byte
+
+	if controllersOnPlatform {
+		for _, secret := range helmValues.ImagePullSecrets {
+			if secret.Name == flux.RemoteCredentialName {
+				return nil, fmt.Errorf("imagePullSecret %q collides with reserved MCP credential secret name", secret.Name)
+			}
+		}
+		remoteCredentialBytes, err = r.configureRemoteVersion(ctx, obj.DeletionTimestamp.IsZero(), &fluxVersion, tenantNamespace, clusters.MCPAccessSecretKey)
+		if err != nil {
+			return nil, err
+		}
+		remoteNamespace = flux.ManageNamespace(mcpCluster, tenantNamespace)
 	}
-	mcpCluster := flux.NewManagedCluster(clusters.MCPCluster, clusters.MCPCluster.RESTConfig(), fluxNamespace, flux.ManagedControlPlane)
 
 	// Sync image pull secrets from platform cluster to MCP
-	flux.ManagePullSecrets(mcpCluster, helmValues.ImagePullSecrets, flux.SecretCopyConfig{
+	controllerCluster := mcpCluster
+	controllerNamespace := fluxNamespace
+	if controllersOnPlatform {
+		controllerCluster = platformCluster
+		if len(remoteCredentialBytes) > 0 {
+			credential = flux.ManageMCPCredentialBytes(controllerCluster, remoteCredentialBytes)
+		} else {
+			credential = flux.ManageMCPCredential(controllerCluster, r.PlatformCluster.Client(), clusters.MCPAccessSecretKey)
+		}
+		controllerNamespace = tenantNamespace
+	}
+	flux.ManagePullSecrets(controllerCluster, helmValues.ImagePullSecrets, flux.SecretCopyConfig{
 		SourceClient:    r.PlatformCluster.Client(),
 		SourceNamespace: r.PodNamespace,
-		TargetNamespace: fluxNamespace,
+		TargetNamespace: controllerNamespace,
 	})
 
 	// Sync chart pull secret within platform cluster from pod namespace to tenant namespace
@@ -164,6 +194,9 @@ func (r *FluxReconciler) createObjectManager(obj *apiv1alpha1.Flux, pc *apiv1alp
 		prefixedChartPullSecret, err = flux.PrefixSecretName(fluxVersion.ChartPullSecret)
 		if err != nil {
 			return nil, fmt.Errorf("error generating secret name: %w", err)
+		}
+		if controllersOnPlatform && prefixedChartPullSecret == flux.RemoteCredentialName {
+			return nil, fmt.Errorf("chartPullSecret %q collides with reserved MCP credential secret name %q", fluxVersion.ChartPullSecret, flux.RemoteCredentialName)
 		}
 		flux.ManagePullSecrets(platformCluster, []corev1.LocalObjectReference{
 			{Name: fluxVersion.ChartPullSecret},
@@ -175,19 +208,22 @@ func (r *FluxReconciler) createObjectManager(obj *apiv1alpha1.Flux, pc *apiv1alp
 		})
 	}
 
-	if err = r.addProviderValues(&fluxVersion, pc, mcpCluster, fluxNamespace); err != nil {
+	if err = r.addProviderValues(&fluxVersion, pc, controllerCluster, controllerNamespace); err != nil {
 		return nil, err
 	}
 
 	// Configure Flux resources (OCIRepository and HelmRelease)
 	flux.ManageFluxResources(flux.ManageFluxResourcesParams{
-		Cluster:             platformCluster,
-		MCPNamespace:        fluxNamespace,
-		ChartPullSecretName: prefixedChartPullSecret,
-		Obj:                 obj,
-		ProviderConfig:      pc,
-		ClusterContext:      clusters,
-		RequestedVersion:    fluxVersion,
+		Cluster:               platformCluster,
+		MCPNamespace:          controllerNamespace,
+		ChartPullSecretName:   prefixedChartPullSecret,
+		Obj:                   obj,
+		ProviderConfig:        pc,
+		ClusterContext:        clusters,
+		RequestedVersion:      fluxVersion,
+		ControllersOnPlatform: controllersOnPlatform,
+		RemoteNamespace:       remoteNamespace,
+		RemoteCredential:      credential,
 	})
 
 	// Create manager and add clusters
@@ -195,32 +231,15 @@ func (r *FluxReconciler) createObjectManager(obj *apiv1alpha1.Flux, pc *apiv1alp
 	mgr.AddCluster(mcpCluster)
 	mgr.AddCluster(platformCluster)
 
-	// create cleaners to remove orphaned pull secret copies
-	platformCleaner := flux.NewSecretCleaner(platformCluster, tenantNamespace, []corev1.LocalObjectReference{
-		{
-			Name: prefixedChartPullSecret,
-		},
-	})
-	controlPlaneSecretCleaner := flux.NewSecretCleaner(mcpCluster, fluxNamespace, helmValues.ImagePullSecrets)
-
-	configMapsToKeep := []corev1.LocalObjectReference{}
-	if pc.Spec.CABundleRef != nil {
-		configMapsToKeep = append(configMapsToKeep, corev1.LocalObjectReference{Name: flux.CustomCABundleConfigMapName})
-	}
-
-	controlPlaneConfigMapCleaner := flux.NewConfigMapCleaner(mcpCluster, fluxNamespace, configMapsToKeep)
-
-	mgr.AddCleaner(platformCleaner)
-	mgr.AddCleaner(controlPlaneSecretCleaner)
-	mgr.AddCleaner(controlPlaneConfigMapCleaner)
+	addCleaners(mgr, platformCluster, controllerCluster, helmValues, prefixedChartPullSecret, pc.Spec.CABundleRef != nil, controllersOnPlatform)
 
 	return mgr, nil
 }
 
 // addProviderValues injects provider-managed additions into the Flux Helm values: an optional
-// custom CA bundle (syncing the CA ConfigMap to the MCP) and the TUF_ROOT env default that lets
-// source-controller run keyless cosign verification on its read-only root filesystem.
-func (r *FluxReconciler) addProviderValues(fluxVersion *apiv1alpha1.FluxVersion, pc *apiv1alpha1.ProviderConfig, mcpCluster flux.ManagedCluster, fluxNamespace string) error {
+// custom CA bundle (syncing the CA ConfigMap to the controller cluster) and the TUF_ROOT env default
+// that lets source-controller run keyless cosign verification on its read-only root filesystem.
+func (r *FluxReconciler) addProviderValues(fluxVersion *apiv1alpha1.FluxVersion, pc *apiv1alpha1.ProviderConfig, controllerCluster flux.ManagedCluster, targetNamespace string) error {
 	var err error
 	if pc.Spec.CABundleRef != nil {
 		// add custom ca volume, volumeMount and envVar to helm values
@@ -229,11 +248,11 @@ func (r *FluxReconciler) addProviderValues(fluxVersion *apiv1alpha1.FluxVersion,
 			return fmt.Errorf("failed to add ca volume to helm values: %w", err)
 		}
 
-		// Sync ca configmap from platform cluster to MCP
-		flux.ManageCaConfigMap(mcpCluster, pc.Spec.CABundleRef.LocalObjectReference, flux.ConfigMapCopyConfig{
+		// Sync ca configmap from platform cluster to controller cluster
+		flux.ManageCaConfigMap(controllerCluster, pc.Spec.CABundleRef.LocalObjectReference, flux.ConfigMapCopyConfig{
 			SourceClient:    r.PlatformCluster.Client(),
 			SourceNamespace: r.PodNamespace,
-			TargetNamespace: fluxNamespace,
+			TargetNamespace: targetNamespace,
 			TargetName:      flux.CustomCABundleConfigMapName,
 		})
 	}
@@ -296,4 +315,52 @@ func allResourcesReady(resources []apiv1alpha1.ManagedResource) bool {
 		}
 	}
 	return true
+}
+
+func installationNamespace(defaultNamespace, override, tenantNamespace string, onPlatform bool) string {
+	if onPlatform {
+		return tenantNamespace
+	}
+	if override != "" {
+		return override
+	}
+	return defaultNamespace
+}
+
+func (r *FluxReconciler) configureRemoteVersion(ctx context.Context, active bool, version *apiv1alpha1.FluxVersion, namespace string, key client.ObjectKey) ([]byte, error) {
+	var data []byte
+	hash := ""
+	var err error
+	if active {
+		data, hash, err = remoteplacement.ReadCredential(ctx, r.PlatformCluster.Client(), key)
+		if err != nil {
+			return nil, err
+		}
+	}
+	version.Values, err = flux.ConfigureRemoteMCPControllers(version.Values, flux.RemoteCredentialName, namespace, hash)
+	return data, err
+}
+
+func addCleaners(mgr flux.Manager, platformCluster, controllerCluster flux.ManagedCluster, helmValues *flux.HelmValues, prefixedChartPullSecret string, hasCA, controllersOnPlatform bool) {
+	// create cleaners to remove orphaned pull secret copies
+	platformSecrets := append([]corev1.LocalObjectReference{}, helmValues.ImagePullSecrets...)
+	platformSecrets = append(platformSecrets, corev1.LocalObjectReference{Name: prefixedChartPullSecret}, corev1.LocalObjectReference{Name: flux.RemoteCredentialName})
+	platformCleaner := flux.NewSecretCleaner(platformCluster, platformCluster.GetDefaultNamespace(), platformSecrets)
+	secretsToKeep := append([]corev1.LocalObjectReference{}, helmValues.ImagePullSecrets...)
+	if controllersOnPlatform {
+		secretsToKeep = append(secretsToKeep, corev1.LocalObjectReference{Name: flux.RemoteCredentialName}, corev1.LocalObjectReference{Name: prefixedChartPullSecret})
+	}
+	controllerSecretCleaner := flux.NewSecretCleaner(controllerCluster, controllerCluster.GetDefaultNamespace(), secretsToKeep)
+
+	configMapsToKeep := []corev1.LocalObjectReference{}
+	if hasCA {
+		configMapsToKeep = append(configMapsToKeep, corev1.LocalObjectReference{Name: flux.CustomCABundleConfigMapName})
+	}
+
+	controllerConfigMapCleaner := flux.NewConfigMapCleaner(controllerCluster, controllerCluster.GetDefaultNamespace(), configMapsToKeep)
+
+	mgr.AddCleaner(platformCleaner)
+	mgr.AddCleaner(controllerSecretCleaner)
+	mgr.AddCleaner(controllerConfigMapCleaner)
+
 }
