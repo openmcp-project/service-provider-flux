@@ -21,14 +21,30 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
+	helmv2 "github.com/fluxcd/helm-controller/api/v2"
+	"github.com/fluxcd/pkg/apis/meta"
+	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
+	"github.com/openmcp-project/controller-utils/pkg/clusters"
 	ctrlerrors "github.com/openmcp-project/controller-utils/pkg/errors"
+	"github.com/openmcp-project/opencontrolplane-runtime/pkg/serviceprovider"
+	"github.com/openmcp-project/opencontrolplane-runtime/pkg/serviceprovider/clusteraccess"
+	libutils "github.com/openmcp-project/openmcp-operator/lib/utils"
 
 	apiv1alpha1 "github.com/openmcp-project/service-provider-flux/api/v1alpha1"
 	"github.com/openmcp-project/service-provider-flux/pkg/flux"
@@ -124,6 +140,63 @@ func TestAllResourcesReady(t *testing.T) {
 			got := allResourcesReady(tt.resources)
 			assert.Equal(t, tt.want, got)
 		})
+	}
+}
+
+func TestReadinessResult(t *testing.T) {
+	tests := []struct {
+		name             string
+		resources        []apiv1alpha1.ManagedResource
+		wantRequeueAfter time.Duration
+		wantReason       string
+	}{
+		{
+			name:      "all ready",
+			resources: fluxResources(apiv1alpha1.Ready, apiv1alpha1.Ready),
+		},
+		{
+			name:             "one pending",
+			resources:        fluxResources(apiv1alpha1.Ready, apiv1alpha1.Pending),
+			wantRequeueAfter: progressCheckInterval,
+			wantReason:       "Reconciling",
+		},
+		{
+			name:       "HelmRelease stalled",
+			resources:  fluxResources(apiv1alpha1.Ready, apiv1alpha1.Failed),
+			wantReason: "Stalled",
+		},
+		{
+			name:             "HelmRelease stalled while the OCIRepository is pending",
+			resources:        fluxResources(apiv1alpha1.Pending, apiv1alpha1.Failed),
+			wantRequeueAfter: progressCheckInterval,
+			wantReason:       "Reconciling",
+		},
+		{
+			name:       "OCIRepository stalled while the HelmRelease is pending",
+			resources:  fluxResources(apiv1alpha1.Failed, apiv1alpha1.Pending),
+			wantReason: "Stalled",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			obj := &apiv1alpha1.Flux{}
+			serviceprovider.StatusProgressing(obj, "Reconciling", "Reconcile in progress")
+			res := readinessResult(obj, tt.resources)
+			assert.Equal(t, tt.wantRequeueAfter, res.RequeueAfter)
+			if tt.wantReason != "" {
+				cond := apimeta.FindStatusCondition(obj.Status.Conditions, serviceprovider.ServiceProviderConditionReady)
+				require.NotNil(t, cond)
+				assert.Equal(t, tt.wantReason, cond.Reason)
+			}
+		})
+	}
+}
+
+// fluxResources returns the managed OCIRepository and HelmRelease with the given phases.
+func fluxResources(ociPhase, hrPhase apiv1alpha1.InstancePhase) []apiv1alpha1.ManagedResource {
+	return []apiv1alpha1.ManagedResource{
+		{TypedObjectReference: corev1.TypedObjectReference{Kind: "OCIRepository"}, Phase: ociPhase},
+		{TypedObjectReference: corev1.TypedObjectReference{Kind: "HelmRelease"}, Phase: hrPhase},
 	}
 }
 
@@ -355,6 +428,134 @@ func Test_updateStatusError(t *testing.T) {
 				return
 			}
 			assert.Error(t, gotErr)
+		})
+	}
+}
+
+func TestCreateOrUpdate_RequeuesWhileProgressing(t *testing.T) {
+	const (
+		currentRevision  = "2.16.0@sha256:current"
+		currentDigest    = "sha256:current"
+		previousRevision = "2.15.0@sha256:previous"
+		previousDigest   = "sha256:previous"
+	)
+	readyConditions := []metav1.Condition{{Type: meta.ReadyCondition, Status: metav1.ConditionTrue, Reason: "Succeeded"}}
+	stalledConditions := []metav1.Condition{
+		{Type: meta.ReadyCondition, Status: metav1.ConditionFalse, Reason: "UpgradeFailed"},
+		{Type: meta.StalledCondition, Status: metav1.ConditionTrue, Reason: "RetriesExceeded"},
+	}
+	tests := []struct {
+		name             string
+		existing         bool
+		ociConditions    []metav1.Condition
+		ociRevision      string
+		hrConditions     []metav1.Condition
+		hrDigest         string
+		wantRequeueAfter time.Duration
+		wantPhase        string
+	}{
+		{
+			// Flux hasn't reconciled the new HelmRelease yet, so the managed resources are not ready.
+			name:             "new resources requeue",
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        serviceprovider.StatusPhaseProgressing,
+		},
+		{
+			name:             "HelmRelease ready for the previous chart requeues",
+			existing:         true,
+			ociConditions:    readyConditions,
+			ociRevision:      currentRevision,
+			hrConditions:     readyConditions,
+			hrDigest:         previousDigest,
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        serviceprovider.StatusPhaseProgressing,
+		},
+		{
+			name:             "HelmRelease stalled on the previous chart requeues",
+			existing:         true,
+			ociConditions:    readyConditions,
+			ociRevision:      currentRevision,
+			hrConditions:     stalledConditions,
+			hrDigest:         previousDigest,
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        serviceprovider.StatusPhaseProgressing,
+		},
+		{
+			name:          "HelmRelease stalled on the current chart doesn't requeue",
+			existing:      true,
+			ociConditions: readyConditions,
+			ociRevision:   currentRevision,
+			hrConditions:  stalledConditions,
+			hrDigest:      currentDigest,
+			wantPhase:     serviceprovider.StatusPhaseProgressing,
+		},
+		{
+			name:             "HelmRelease stalled while the OCIRepository is pending requeues",
+			existing:         true,
+			ociRevision:      previousRevision,
+			hrConditions:     stalledConditions,
+			hrDigest:         previousDigest,
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        serviceprovider.StatusPhaseProgressing,
+		},
+		{
+			name:          "OCIRepository stalled while the HelmRelease is pending doesn't requeue",
+			existing:      true,
+			ociConditions: stalledConditions,
+			wantPhase:     serviceprovider.StatusPhaseProgressing,
+		},
+		{
+			name:          "ready for the current chart doesn't requeue",
+			existing:      true,
+			ociConditions: readyConditions,
+			ociRevision:   currentRevision,
+			hrConditions:  readyConditions,
+			hrDigest:      currentDigest,
+			wantPhase:     serviceprovider.StatusPhaseReady,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			require.NoError(t, clientgoscheme.AddToScheme(scheme))
+			require.NoError(t, sourcev1.AddToScheme(scheme))
+			require.NoError(t, helmv2.AddToScheme(scheme))
+			restConfig := &rest.Config{Host: "https://cluster.example.com"}
+
+			obj := &apiv1alpha1.Flux{
+				ObjectMeta: metav1.ObjectMeta{Name: "flux", Namespace: "project-a--ws-b"},
+				Spec:       apiv1alpha1.FluxSpec{Version: "v2.6.0"},
+			}
+			tenantNamespace, err := libutils.StableMCPNamespace(obj.Name, obj.Namespace)
+			require.NoError(t, err)
+			platformClient := fake.NewClientBuilder().WithScheme(scheme)
+			if tt.existing {
+				ociRepo := &sourcev1.OCIRepository{
+					ObjectMeta: metav1.ObjectMeta{Name: flux.OCIRepositoryName, Namespace: tenantNamespace},
+					Status:     sourcev1.OCIRepositoryStatus{Conditions: tt.ociConditions},
+				}
+				if tt.ociRevision != "" {
+					ociRepo.Status.Artifact = &meta.Artifact{Revision: tt.ociRevision}
+				}
+				platformClient = platformClient.WithObjects(ociRepo, &helmv2.HelmRelease{
+					ObjectMeta: metav1.ObjectMeta{Name: flux.HelmReleaseName, Namespace: tenantNamespace},
+					Status:     helmv2.HelmReleaseStatus{Conditions: tt.hrConditions, LastAttemptedRevisionDigest: tt.hrDigest},
+				})
+			}
+			platform := clusters.NewTestClusterFromClient("platform", platformClient.Build()).WithRESTConfig(restConfig)
+			mcp := clusters.NewTestClusterFromClient("mcp", fake.NewClientBuilder().WithScheme(scheme).Build()).WithRESTConfig(restConfig)
+
+			r := &FluxReconciler{PlatformCluster: platform, PodNamespace: "provider-system"}
+			pc := &apiv1alpha1.ProviderConfig{
+				Spec: apiv1alpha1.ProviderConfigSpec{
+					Versions: []apiv1alpha1.FluxVersion{{Version: "v2.6.0", ChartVersion: "2.16.0", ChartURL: strPtr("oci://example.com/flux2")}},
+				},
+			}
+
+			res, err := r.CreateOrUpdate(context.Background(), obj, pc, clusteraccess.ClusterContext{MCPCluster: mcp})
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantRequeueAfter, res.RequeueAfter)
+			assert.Equal(t, tt.wantPhase, obj.Status.Phase)
 		})
 	}
 }

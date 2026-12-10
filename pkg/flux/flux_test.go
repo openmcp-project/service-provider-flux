@@ -20,6 +20,7 @@ import (
 	"time"
 
 	helmv2 "github.com/fluxcd/helm-controller/api/v2"
+	"github.com/fluxcd/pkg/apis/meta"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	"github.com/openmcp-project/controller-utils/pkg/clusters"
 	"github.com/stretchr/testify/assert"
@@ -82,6 +83,76 @@ func TestFluxStatus(t *testing.T) {
 			expected: apiv1alpha1.Pending, // FluxStatus returns Pending when not ready
 		},
 		{
+			name: "HelmRelease ready for an older generation",
+			obj: &helmv2.HelmRelease{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "test",
+					Namespace:  "test-ns",
+					Generation: 2,
+				},
+				Status: helmv2.HelmReleaseStatus{
+					Conditions: []metav1.Condition{
+						{
+							Type:               "Ready",
+							Status:             metav1.ConditionTrue,
+							ObservedGeneration: 1,
+						},
+					},
+				},
+			},
+			rl:       apiv1alpha1.PlatformCluster,
+			expected: apiv1alpha1.Pending,
+		},
+		{
+			name: "stalled HelmRelease",
+			obj: &helmv2.HelmRelease{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test",
+					Namespace: "test-ns",
+				},
+				Status: helmv2.HelmReleaseStatus{
+					Conditions: []metav1.Condition{
+						{
+							Type:   "Ready",
+							Status: metav1.ConditionFalse,
+						},
+						{
+							Type:   "Stalled",
+							Status: metav1.ConditionTrue,
+						},
+					},
+				},
+			},
+			rl:       apiv1alpha1.PlatformCluster,
+			expected: apiv1alpha1.Failed,
+		},
+		{
+			name: "HelmRelease stalled for an older generation",
+			obj: &helmv2.HelmRelease{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "test",
+					Namespace:  "test-ns",
+					Generation: 2,
+				},
+				Status: helmv2.HelmReleaseStatus{
+					Conditions: []metav1.Condition{
+						{
+							Type:               "Ready",
+							Status:             metav1.ConditionFalse,
+							ObservedGeneration: 1,
+						},
+						{
+							Type:               "Stalled",
+							Status:             metav1.ConditionTrue,
+							ObservedGeneration: 1,
+						},
+					},
+				},
+			},
+			rl:       apiv1alpha1.PlatformCluster,
+			expected: apiv1alpha1.Pending,
+		},
+		{
 			name: "terminating HelmRelease",
 			obj: &helmv2.HelmRelease{
 				ObjectMeta: metav1.ObjectMeta{
@@ -117,6 +188,76 @@ func TestFluxStatus(t *testing.T) {
 }
 
 // TestSimpleStatus tests the SimpleStatus function
+func TestHelmReleaseStatus(t *testing.T) {
+	readyConditions := []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue}}
+	stalledConditions := []metav1.Condition{
+		{Type: "Ready", Status: metav1.ConditionFalse},
+		{Type: "Stalled", Status: metav1.ConditionTrue},
+	}
+	tests := []struct {
+		name         string
+		hrConditions []metav1.Condition
+		hrDigest     string
+		ociRevision  string
+		expected     apiv1alpha1.InstancePhase
+	}{
+		{
+			name:         "ready for the current chart",
+			hrConditions: readyConditions,
+			hrDigest:     "sha256:current",
+			ociRevision:  "2.16.0@sha256:current",
+			expected:     apiv1alpha1.Ready,
+		},
+		{
+			name:         "ready for the previous chart",
+			hrConditions: readyConditions,
+			hrDigest:     "sha256:previous",
+			ociRevision:  "2.16.0@sha256:current",
+			expected:     apiv1alpha1.Pending,
+		},
+		{
+			name:         "stalled on the current chart",
+			hrConditions: stalledConditions,
+			hrDigest:     "sha256:current",
+			ociRevision:  "2.16.0@sha256:current",
+			expected:     apiv1alpha1.Failed,
+		},
+		{
+			name:         "stalled on the previous chart",
+			hrConditions: stalledConditions,
+			hrDigest:     "sha256:previous",
+			ociRevision:  "2.16.0@sha256:current",
+			expected:     apiv1alpha1.Pending,
+		},
+		{
+			name:         "stalled without an OCIRepository artifact",
+			hrConditions: stalledConditions,
+			hrDigest:     "sha256:previous",
+			expected:     apiv1alpha1.Failed,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ociRepo := &sourcev1.OCIRepository{}
+			if tt.ociRevision != "" {
+				ociRepo.Status.Artifact = &meta.Artifact{Revision: tt.ociRevision}
+			}
+			hr := &helmv2.HelmRelease{
+				Status: helmv2.HelmReleaseStatus{Conditions: tt.hrConditions, LastAttemptedRevisionDigest: tt.hrDigest},
+			}
+			statusFunc := HelmReleaseStatus(NewManagedObject(ociRepo, ManagedObjectContext{}))
+			status := statusFunc(hr, apiv1alpha1.PlatformCluster)
+			assert.Equal(t, tt.expected, status.Phase)
+			assert.Equal(t, apiv1alpha1.PlatformCluster, status.Location)
+		})
+	}
+}
+
+func TestArtifactDigest(t *testing.T) {
+	assert.Equal(t, "sha256:abc", artifactDigest("2.16.0@sha256:abc"))
+	assert.Equal(t, "sha256:abc", artifactDigest("sha256:abc"))
+}
+
 func TestSimpleStatus(t *testing.T) {
 	tests := []struct {
 		name     string
