@@ -13,3 +13,5 @@ jobs:
       contents: write # Required by the shared release workflow.
       pull-requests: read # Read merged PRs for the changelog.
     uses: openmcp-project/build/.github/workflows/release.lib.yaml@494559b5401b85f9101c5e88df3281c8644e3802 # v1.0.0
+    secrets:
+      OPENCONTROLPLANE_CI_PEM_FILE: ${{ secrets.OPENCONTROLPLANE_CI_PEM_FILE }}

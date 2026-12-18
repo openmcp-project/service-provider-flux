@@ -12,3 +12,5 @@ jobs:
     permissions:
       contents: write # Required by the shared generation workflow.
     uses: openmcp-project/build/.github/workflows/renovate-generate.lib.yaml@494559b5401b85f9101c5e88df3281c8644e3802 # v1.0.0
+    secrets:
+      OPENCONTROLPLANE_CI_PEM_FILE: ${{ secrets.OPENCONTROLPLANE_CI_PEM_FILE }}
