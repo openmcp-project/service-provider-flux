@@ -70,6 +70,12 @@ type Status struct {
 	Phase    v1alpha1.InstancePhase
 	Message  string
 	Location v1alpha1.ResourceLocation
+	// Working reports whether Flux hasn't reached a verdict on the current generation of this object yet:
+	// no Ready condition, a stale observedGeneration, Ready=Unknown, or a HelmRelease verdict that belongs to
+	// the previous chart. Ready=False for the current generation is a failure, so Working is false; Flux
+	// keeps retrying it with backoff but can't fix it by itself. It is only meaningful while the object is
+	// not ready.
+	Working bool
 }
 
 // NewManagedObject creates a new ManagedObject instance to manage the given client.Object.

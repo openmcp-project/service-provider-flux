@@ -141,7 +141,13 @@ func init() {
 	})
 }
 
-// PollInterval returns the poll interval duration from the spec.
+// defaultPollInterval matches the CRD default of spec.pollInterval.
+const defaultPollInterval = time.Minute
+
+// PollInterval returns the poll interval duration from the spec, or the default if it isn't set.
 func (o *ProviderConfig) PollInterval() time.Duration {
+	if o.Spec.PollInterval == nil {
+		return defaultPollInterval
+	}
 	return o.Spec.PollInterval.Duration
 }

@@ -39,7 +39,23 @@ import (
 	"github.com/openmcp-project/service-provider-flux/pkg/flux"
 )
 
-const conditionReasonError = "ReconcileError"
+const (
+	conditionReasonError = "ReconcileError"
+
+	// progressCheckInterval is how long to wait before checking the managed resources again while Flux is
+	// still working on them. Status changes of the managed resources don't trigger a reconcile. The runtime's
+	// own requeue is ProviderConfig.PollInterval() today and becomes ~30m with openmcp-project/opencontrolplane-runtime#90.
+	progressCheckInterval = 10 * time.Second
+
+	// failedCheckInterval replaces progressCheckInterval once every not-ready managed resource has failed on its
+	// current generation without stalling (Ready=False), e.g. a missing chart tag or a pull-secret error. Flux
+	// keeps retrying those with backoff but can't fix them by itself, so polling every 10s only adds load.
+	// 30s mirrors helm-controller's --requeue-dependency.
+	failedCheckInterval = 30 * time.Second
+
+	// ociRepositoryKind is the kind of the managed OCIRepository as it appears in the status resources.
+	ociRepositoryKind = "OCIRepository"
+)
 
 // ErrManagedResources is an end-user facing error if errors are present inside Flux.Status.ManagedResources
 var ErrManagedResources = errors.New("resources contain reconcile errors")
@@ -63,7 +79,7 @@ func (r *FluxReconciler) CreateOrUpdate(ctx context.Context, obj *apiv1alpha1.Fl
 		return ctrl.Result{}, ctrlerrors.IgnoreInvalidUserInput(err)
 	}
 	results, err := mgr.Apply(ctx)
-	managedResources, resultContainsErrors := resultsToResources(ctx, results)
+	managedResources, resultContainsErrors, working := resultsToResources(ctx, results)
 	obj.Status.Resources = managedResources
 	if allResourcesReady(managedResources) && err == nil {
 		serviceprovider.StatusReady(obj)
@@ -71,7 +87,38 @@ func (r *FluxReconciler) CreateOrUpdate(ctx context.Context, obj *apiv1alpha1.Fl
 	if resultContainsErrors || err != nil {
 		return ctrl.Result{}, updateStatusError(obj, resultContainsErrors, err)
 	}
-	return ctrl.Result{}, nil
+	return readinessResult(obj, managedResources, working), nil
+}
+
+// readinessResult returns when to check the managed resources again. It marks the Flux object as
+// stalled if Flux has stopped retrying one of them and nothing else can still clear that. working reports
+// whether Flux is still busy with any not-ready resource, as opposed to all of them having failed on their
+// current generation.
+func readinessResult(obj *apiv1alpha1.Flux, resources []apiv1alpha1.ManagedResource, working bool) ctrl.Result {
+	switch {
+	case allResourcesReady(resources):
+		return ctrl.Result{}
+	case anyResourceFailed(resources, ociRepositoryKind):
+		// The HelmRelease installs from the OCIRepository, so the dependency runs source -> release.
+		// A stalled source can't be cleared from downstream: a HelmRelease that is still pending is only
+		// waiting on a dead source.
+		serviceprovider.StatusProgressing(obj, "Stalled", "Managed resources are stalled and need a change to recover")
+		return ctrl.Result{}
+	case anyResourceWaiting(resources):
+		// A resource that is still pending can clear another one's failure, e.g. a new chart version from
+		// the OCIRepository makes helm-controller retry a stalled HelmRelease. Poll quickly only while Flux
+		// is busy with the current generation. A resource that failed without stalling waits for a fix or
+		// for Flux's next retry, so back off.
+		if working {
+			return ctrl.Result{RequeueAfter: progressCheckInterval}
+		}
+		return ctrl.Result{RequeueAfter: failedCheckInterval}
+	default:
+		// Flux has stopped retrying, so polling won't change anything. A spec change of the Flux object
+		// triggers a reconcile; otherwise the runtime's default requeue checks again.
+		serviceprovider.StatusProgressing(obj, "Stalled", "Managed resources are stalled and need a change to recover")
+		return ctrl.Result{}
+	}
 }
 
 // Delete is called on every delete event
@@ -83,7 +130,7 @@ func (r *FluxReconciler) Delete(ctx context.Context, obj *apiv1alpha1.Flux, pc *
 		return ctrl.Result{}, ctrlerrors.IgnoreInvalidUserInput(err)
 	}
 	results, err := mgr.Delete(ctx)
-	managedResources, resultContainsErrors := resultsToResources(ctx, results)
+	managedResources, resultContainsErrors, _ := resultsToResources(ctx, results)
 	obj.Status.Resources = managedResources
 	if flux.AllDeleted(results) && err == nil {
 		return ctrl.Result{}, nil
@@ -257,9 +304,13 @@ func selectFluxVersion(requestedVersion string, pc *apiv1alpha1.ProviderConfig) 
 	return apiv1alpha1.FluxVersion{}, fmt.Errorf("%w: requested version (%s) is not available", ctrlerrors.ErrInvalidUserInput, requestedVersion)
 }
 
-func resultsToResources(ctx context.Context, results []flux.Result) ([]apiv1alpha1.ManagedResource, bool) {
+// resultsToResources maps the manager's results to the managed-resource status entries. It also reports
+// whether any result still contains a reconcile error, and whether Flux is still busy with any managed
+// resource (working), which readinessResult uses to decide how fast to requeue.
+func resultsToResources(ctx context.Context, results []flux.Result) ([]apiv1alpha1.ManagedResource, bool, bool) {
 	l := log.FromContext(ctx)
 	containsError := false
+	working := false
 	resources := make([]apiv1alpha1.ManagedResource, 0, len(results))
 	for _, res := range results {
 		obj := res.Object.GetObject()
@@ -274,12 +325,15 @@ func resultsToResources(ctx context.Context, results []flux.Result) ([]apiv1alph
 			Message:  status.Message,
 			Location: status.Location,
 		})
+		if status.Working {
+			working = true
+		}
 		if res.Error != nil {
 			containsError = true
 			l.Error(res.Error, "object reconcile failed", "objectID", flux.ObjectID(obj))
 		}
 	}
-	return resources, containsError
+	return resources, containsError, working
 }
 
 func nilIfEmptyString(str string) *string {
@@ -296,4 +350,24 @@ func allResourcesReady(resources []apiv1alpha1.ManagedResource) bool {
 		}
 	}
 	return true
+}
+
+// anyResourceFailed reports whether a managed resource of the given kind has failed.
+func anyResourceFailed(resources []apiv1alpha1.ManagedResource, kind string) bool {
+	for _, res := range resources {
+		if res.Kind == kind && res.Phase == apiv1alpha1.Failed {
+			return true
+		}
+	}
+	return false
+}
+
+// anyResourceWaiting reports whether a managed resource is neither ready nor failed.
+func anyResourceWaiting(resources []apiv1alpha1.ManagedResource) bool {
+	for _, res := range resources {
+		if res.Phase != apiv1alpha1.Ready && res.Phase != apiv1alpha1.Failed {
+			return true
+		}
+	}
+	return false
 }
