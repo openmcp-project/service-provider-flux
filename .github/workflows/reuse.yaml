@@ -7,4 +7,4 @@ permissions:
 
 jobs:
   run_reuse:
-    uses: openmcp-project/build/.github/workflows/reuse.lib.yaml@494559b5401b85f9101c5e88df3281c8644e3802 # v1.0.0
+    uses: openmcp-project/build/.github/workflows/reuse.lib.yaml@f7f10854730ea019dc4e748539ce2b859e38ce23 # v1.1.1
